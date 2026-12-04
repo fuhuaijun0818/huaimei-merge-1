@@ -1,4 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { analyzePhotoFile } from "./photo-assessment.js";
+import {
+  buildSelfAssessmentQuestion,
+  SELF_ASSESSMENT_AREAS,
+  SELF_ASSESSMENT_DISCLOSURE,
+  SELF_ASSESSMENT_SCALE
+} from "./photo-self-assessment.js";
 
 const QUICK_QUESTIONS = [
   "脸部松弛，想了解抗初老项目",
@@ -178,9 +185,194 @@ function FeedbackIcon({ type }) {
   );
 }
 
+function photoScoreTone(assessment) {
+  return assessment?.tone || "low";
+}
+
+function PhotoScoreBadge({ assessment, status = "", compact = false }) {
+  if (status === "scoring") {
+    return <span className={`photo-score-badge is-scoring ${compact ? "is-compact" : ""}`} aria-label="照片评分中">···</span>;
+  }
+  if (status === "failed") {
+    return <span className={`photo-score-badge is-failed ${compact ? "is-compact" : ""}`} title="照片评分暂不可用">!</span>;
+  }
+  if (!assessment?.available) return null;
+  return (
+    <span
+      className={`photo-score-badge ${photoScoreTone(assessment)} ${compact ? "is-compact" : ""}`}
+      title={`照片自检 ${assessment.score} 分：${assessment.label}`}
+    >
+      {assessment.score}
+    </span>
+  );
+}
+
+function SelfAssessmentPanel({ assistantBusy = false, onSubmit }) {
+  const [ratings, setRatings] = useState({});
+  const [note, setNote] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+  const selectedCount = Object.values(ratings).filter((value) => Number(value) > 0).length;
+  const updateRating = (key, value) => {
+    setRatings((current) => ({ ...current, [key]:current[key] === value ? 0 : value }));
+    setSubmitted(false);
+  };
+  const submit = async (event) => {
+    event.preventDefault();
+    const question = buildSelfAssessmentQuestion(ratings, note);
+    if (!question) return;
+    await onSubmit?.(question);
+    setSubmitted(true);
+  };
+  return (
+    <section className="photo-self-assessment" aria-label="个人关注自评">
+      <header>
+        <span>本人自评 · 可选</span>
+        <h3>你更关注哪些方面？</h3>
+        <p>{SELF_ASSESSMENT_DISCLOSURE}</p>
+      </header>
+      <form onSubmit={submit}>
+        <div className="photo-self-assessment-list">
+          {SELF_ASSESSMENT_AREAS.map((area) => (
+            <div className="photo-self-assessment-row" data-self-assessment-key={area.key} key={area.key}>
+              <div>
+                <strong>{area.label}</strong>
+                <span>{area.hint}</span>
+              </div>
+              <div className="photo-self-assessment-scale" role="group" aria-label={`${area.label}关注程度`}>
+                {SELF_ASSESSMENT_SCALE.map((scale) => (
+                  <button
+                    type="button"
+                    className={ratings[area.key] === scale.value ? "is-selected" : ""}
+                    aria-pressed={ratings[area.key] === scale.value}
+                    aria-label={`${area.label}：${scale.label}，${scale.value}分`}
+                    data-self-rating={scale.value}
+                    onClick={() => updateRating(area.key, scale.value)}
+                    key={scale.value}
+                  >
+                    {scale.value}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+        <label className="photo-self-assessment-note">
+          <span>补充说明（选填）</span>
+          <textarea
+            maxLength={300}
+            value={note}
+            onChange={(event) => { setNote(event.target.value); setSubmitted(false); }}
+            placeholder="例如：更想了解自然风格、恢复期或一般区别…"
+          />
+        </label>
+        <footer>
+          <span>{submitted ? "自评已加入本次咨询" : assistantBusy ? "选择后将排到当前回复之后发送" : selectedCount ? `已选择 ${selectedCount} 项关注` : "请至少选择一项关注程度"}</span>
+          <button type="submit" disabled={!selectedCount || submitted}>
+            {submitted ? "已加入，等待小美回复" : "带着自评继续咨询"}
+          </button>
+        </footer>
+      </form>
+    </section>
+  );
+}
+
+function PhotoAssessmentReport({ message, assistantBusy, onSelfAssessmentSubmit }) {
+  const attachments = message.attachments || [];
+  const scored = attachments.filter((item) => item.photoAssessment?.available);
+  const latestItem = scored.at(-1);
+  const latest = latestItem?.photoAssessment;
+  const status = message.photoAssessmentStatus || (latest ? "complete" : "scoring");
+  const selectedImage = latestItem?.previewUrl
+    ? latestItem
+    : attachments.find((item) => item.previewUrl);
+  const metrics = latest ? [
+    { label:"清晰度指数", value:(latest.measurements?.average_edge ?? 0).toFixed(2), score:latest.dimensions?.clarity },
+    { label:"平均曝光", value:(latest.measurements?.average_brightness ?? 0).toFixed(1), score:latest.dimensions?.exposure },
+    { label:"明暗层次", value:(latest.measurements?.contrast_spread ?? 0).toFixed(1), score:latest.dimensions?.contrast },
+    { label:"有效分辨率", value:`${latest.source?.width || 0} × ${latest.source?.height || 0}`, score:latest.dimensions?.resolution }
+  ] : [];
+  return (
+    <article className="photo-report-message" data-photo-report-id={message.id} aria-live="polite">
+      <section className="photo-report-card" aria-label="照片质量自检报告">
+        <header className="photo-report-header">
+          <div>
+            <span className="photo-report-kicker">照片质量 · 发送后结果</span>
+            <h2>不止一个分数，<br /><em>而是一套照片质量报告</em></h2>
+            <p>只检查照片是否适合作为咨询参考，不代表外貌、皮肤状况或医疗判断。</p>
+          </div>
+          {latest && (
+            <div className="photo-report-overall">
+              <span>综合</span>
+              <strong>{latest.score}</strong>
+              <small>/100</small>
+              <em>{latest.label}</em>
+            </div>
+          )}
+        </header>
+        <div className="photo-report-switcher" aria-label="已发送图片">
+          {attachments.filter((item) => item.previewUrl).map((item, index) => (
+            <span className={item.upload_id === selectedImage?.upload_id ? "is-active" : ""} key={item.upload_id}>
+              <img src={item.previewUrl} alt="" />
+              <i>照片 {index + 1}</i>
+              <b>{item.photoAssessment?.score ?? "···"}</b>
+            </span>
+          ))}
+        </div>
+        <div className="photo-report-grid">
+          <figure className="photo-report-preview">
+            {selectedImage?.previewUrl
+              ? <img src={selectedImage.previewUrl} alt={selectedImage.file_name || "已发送的照片"} />
+              : <span>图片预览不可用</span>}
+            <i className="photo-report-corner top-left" />
+            <i className="photo-report-corner top-right" />
+            <i className="photo-report-corner bottom-left" />
+            <i className="photo-report-corner bottom-right" />
+            {status === "scoring" && <span className="photo-report-scanline" aria-hidden="true" />}
+            <figcaption>已发送原图 · 本地分析</figcaption>
+          </figure>
+          <div className="photo-report-results">
+            {latest ? (
+              <>
+                <div className="photo-report-section-title">
+                  <strong>你的照片质量指标</strong>
+                  <span>越高越适合作为咨询参考</span>
+                </div>
+                <div className="photo-report-list">
+                  {metrics.map((metric) => {
+                    const score = Math.max(0, Math.min(100, Number(metric.score) || 0));
+                    return (
+                      <div className="photo-report-row" key={metric.label}>
+                        <div><strong>{metric.label}</strong><span>{metric.value}</span></div>
+                        <i className="photo-report-meter" style={{ "--report-score":`${score}%` }}><b /></i>
+                        <em>{score.toFixed(1)}</em>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="photo-report-advice">
+                  <span>优化建议</span>
+                  <strong>{latest.suggestions?.[0]}</strong>
+                </div>
+                <p className="photo-report-disclaimer">{latest.disclaimer}</p>
+              </>
+            ) : (
+              <div className={`photo-report-loading ${status === "failed" ? "is-failed" : ""}`}>
+                <span className="photo-report-spinner" aria-hidden="true">{status === "failed" ? "!" : ""}</span>
+                <strong>{status === "failed" ? "照片评分暂不可用" : "图片已发送，正在生成报告"}</strong>
+                <p>{status === "failed" ? "本次未能读取图片像素，不影响您继续咨询。" : "正在分析清晰度、曝光、明暗层次和有效分辨率。"}</p>
+              </div>
+            )}
+          </div>
+        </div>
+        {latest && <SelfAssessmentPanel assistantBusy={assistantBusy} onSubmit={onSelfAssessmentSubmit} />}
+      </section>
+    </article>
+  );
+}
+
 function Composer({ value, onChange, onSubmit, disabled, restoringSession, inputRef, onStop, waiting, uploadCapability, onUpload, uploadError, onRetryUpload, pendingAttachments = [], onRemoveAttachment }) {
   const filePickerRef = useRef(null);
-  const canSend = value.trim() && !disabled;
+  const canSend = Boolean(value.trim() || pendingAttachments.length) && !disabled;
   return (
     <div className="composer-area">
       <form className="composer" onSubmit={onSubmit}>
@@ -196,22 +388,24 @@ function Composer({ value, onChange, onSubmit, disabled, restoringSession, input
         )}
         <div className={`composer-box ${pendingAttachments.length ? "has-attachments" : ""}`}>
           {pendingAttachments.length > 0 && (
-            <div className="composer-attachments" aria-label="待发送附件">
-              {pendingAttachments.map((item) => (
-                <div className="composer-attachment" key={item.upload_id}>
-                  {item.previewUrl
-                    ? <img src={item.previewUrl} alt={item.file_name || "待发送图片"} />
-                    : <span className="composer-attachment-file">PDF</span>}
-                  <button
-                    type="button"
-                    className="composer-attachment-remove"
-                    aria-label={`移除附件 ${item.file_name || ""}`}
-                    onClick={() => onRemoveAttachment?.(item.upload_id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
+            <div className="composer-media">
+              <div className="composer-attachments" aria-label="待发送附件">
+                {pendingAttachments.map((item) => (
+                  <div className="composer-attachment" key={item.upload_id}>
+                    {item.previewUrl
+                      ? <img src={item.previewUrl} alt={item.file_name || "待发送图片"} />
+                      : <span className="composer-attachment-file">PDF</span>}
+                    <button
+                      type="button"
+                      className="composer-attachment-remove"
+                      aria-label={`移除附件 ${item.file_name || ""}`}
+                      onClick={() => onRemoveAttachment?.(item.upload_id)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
           <div className="composer-row">
@@ -236,12 +430,12 @@ function Composer({ value, onChange, onSubmit, disabled, restoringSession, input
                 // Shift+Enter 在输入框内换行，回车才发送。
                 if (event.shiftKey) return;
                 event.preventDefault();
-                if (!value.trim() || disabled) return;
+                if ((!value.trim() && !pendingAttachments.length) || disabled) return;
                 onSubmit({ preventDefault() {} });
               }}
               maxLength={1000}
               onChange={(event) => onChange(event.target.value)}
-              placeholder="描述您的关注点，例如：脸部松弛、肤色暗沉…"
+              placeholder="描述您的关注点，也可以直接发送图片…"
               value={value}
             />
             <button className="send-button" type="submit" disabled={!canSend} aria-label="发送咨询">
@@ -525,13 +719,18 @@ function ConversationFeedback({ feedback, onFeedback }) {
   );
 }
 
-function ChatMessage({ message, showLeadCapture, leadState, appointmentState, onLeadSubmit, onAppointmentSubmit, feedback, onFeedback, onPreview, onRetry }) {
+function ChatMessage({ message, showLeadCapture, leadState, appointmentState, onLeadSubmit, onAppointmentSubmit, feedback, onFeedback, onPreview, onRetry, assistantBusy, onPhotoSelfAssessmentSubmit }) {
   if (message.role === "user") return (
     <div className={`user-message ${message.status ? `is-${message.status}` : ""}`}>
       {message.attachments?.length > 0 && (
         <div className="message-attachments" aria-label="已发送附件">
           {message.attachments.map((item) => item.previewUrl
-            ? <img key={item.upload_id} src={item.previewUrl} alt={item.file_name || "已发送图片"} />
+            ? (
+              <span className="message-attachment-image" key={item.upload_id}>
+                <img src={item.previewUrl} alt={item.file_name || "已发送图片"} />
+                <PhotoScoreBadge assessment={item.photoAssessment} status={item.photoAssessmentStatus} compact />
+              </span>
+            )
             : <span key={item.upload_id} className="message-attachment-file">{item.file_name || "PDF"}</span>)}
         </div>
       )}
@@ -550,6 +749,13 @@ function ChatMessage({ message, showLeadCapture, leadState, appointmentState, on
         </em>
       )}
     </div>
+  );
+  if (message.role === "photo-report") return (
+    <PhotoAssessmentReport
+      message={message}
+      assistantBusy={assistantBusy}
+      onSelfAssessmentSubmit={onPhotoSelfAssessmentSubmit}
+    />
   );
   // 历史回读里的人工顾问回复（B 的会话留档）：与 AI 气泡分开显示，
   // 客户能一眼看出哪一条是人发的。
@@ -605,6 +811,7 @@ export function App() {
   const sessionEpochRef = useRef(0);
   const activeRequestRef = useRef(null);
   const stoppedByUserRef = useRef(false);
+  const pendingSelfAssessmentRef = useRef("");
   const scrollerRef = useRef(null);
   const atBottomRef = useRef(true);
   const seenMessageKeysRef = useRef(new Set());
@@ -621,6 +828,10 @@ export function App() {
   // 附件缩略图使用浏览器本地 object URL；发送、移除或离开页面时统一释放。
   const attachmentUrlsRef = useRef(new Set());
   const chatStarted = messages.length > 0 || isLoading || Boolean(appointmentState.intake);
+  const latestPhotoReport = useMemo(
+    () => [...messages].reverse().find((message) => message.role === "photo-report"),
+    [messages]
+  );
 
   const statusText = useMemo(() => isLoading ? "正在为您整理相关项目信息…" : "", [isLoading]);
 
@@ -677,6 +888,15 @@ export function App() {
   useEffect(() => {
     if (atBottomRef.current) stickToBottom();
   }, [isLoading]);
+
+  useEffect(() => {
+    if (latestPhotoReport?.photoAssessmentStatus !== "complete") return;
+    const reports = document.querySelectorAll(".photo-report-message");
+    const latest = reports[reports.length - 1];
+    if (!latest) return;
+    latest.scrollIntoView({ block:"start", behavior:"smooth" });
+    atBottomRef.current = false;
+  }, [latestPhotoReport?.id, latestPhotoReport?.photoAssessmentStatus]);
 
   const resetConversation = async () => {
     const epoch = ++sessionEpochRef.current;
@@ -1030,9 +1250,14 @@ export function App() {
   const submitQuestion = async (event) => {
     event?.preventDefault?.();
     if (isLoading || restoringSession || questionInFlightRef.current) return;
-    const question = input.trim();
+    const typedQuestion = input.trim();
+    const hasImageAttachment = pendingAttachments.some((item) => String(item.mime_type || "").startsWith("image/"));
+    const skipAiReply = !typedQuestion && hasImageAttachment;
+    const question = typedQuestion || (hasImageAttachment
+      ? "发送了一张照片"
+      : pendingAttachments.length ? "发送了一份资料" : "");
     if (!question) return;
-    await sendQuestion({ question });
+    await sendQuestion({ question, skipAiReply });
   };
 
   // 客户端消息标识随消息一起发给服务端，并用同一个标识做幂等键：重试不会
@@ -1247,6 +1472,8 @@ export function App() {
           mime_type: file.type,
           size: file.size,
           previewUrl,
+          // 评分只在用户真正发送这轮消息时触发；File 仅保留在当前浏览器内存。
+          sourceFile: file,
           matched_asset: body.matched_asset || null
         }
       ]);
@@ -1255,7 +1482,41 @@ export function App() {
     }
   };
 
-  const sendQuestion = async ({ question, clientMessageId, retryOfId, attachments: retryAttachments = [] }) => {
+  const scoreSentPhotoAttachments = async (messageKey, attachmentContexts) => {
+    const images = attachmentContexts.filter((item) => String(item.mime_type || "").startsWith("image/")
+      && item.sourceFile
+      && !item.photoAssessment?.available);
+    if (!images.length) return;
+    const scored = await Promise.all(images.map(async (item) => {
+      try {
+        const photoAssessment = await analyzePhotoFile(item.sourceFile);
+        return {
+          upload_id:item.upload_id,
+          photoAssessment,
+          photoAssessmentStatus:photoAssessment?.available ? "complete" : "failed"
+        };
+      } catch {
+        return { upload_id:item.upload_id, photoAssessment:null, photoAssessmentStatus:"failed" };
+      }
+    }));
+    const byUploadId = new Map(scored.map((item) => [item.upload_id, item]));
+    const reportStatus = scored.every((item) => item.photoAssessmentStatus === "complete") ? "complete" : "failed";
+    setMessages((current) => current.map((message) => {
+      const isCustomerTurn = message.clientMessageId === messageKey;
+      const isPhotoReport = message.role === "photo-report" && message.parentClientMessageId === messageKey;
+      if (!isCustomerTurn && !isPhotoReport) return message;
+      return {
+        ...message,
+        ...(isPhotoReport ? { photoAssessmentStatus:reportStatus } : {}),
+        attachments:(message.attachments || []).map((item) => {
+          const assessment = byUploadId.get(item.upload_id);
+          return assessment ? { ...item, ...assessment } : item;
+        })
+      };
+    }));
+  };
+
+  const sendQuestion = async ({ question, clientMessageId, retryOfId, attachments: retryAttachments = [], skipAiReply = false }) => {
     const messageKey = clientMessageId || globalThis.crypto?.randomUUID?.() || `web-msg-${Date.now()}`;
     // 发送前附件还挂在输入框里；发送后缩略图随用户消息保留，重试时仍使用同一批附件。
     const attachmentContexts = retryOfId ? retryAttachments : pendingAttachments;
@@ -1264,31 +1525,55 @@ export function App() {
       file_name:item.file_name,
       matched_asset:item.matched_asset || null
     }));
+    const messageAttachments = attachmentContexts.map((item) => ({
+      upload_id:item.upload_id,
+      file_name:item.file_name,
+      matched_asset:item.matched_asset || null,
+      photoAssessment:item.photoAssessment || null,
+      photoAssessmentStatus:item.photoAssessment?.available
+        ? "complete"
+        : String(item.mime_type || "").startsWith("image/") ? "scoring" : null,
+      previewUrl:item.previewUrl || "",
+      sourceFile:item.sourceFile || null
+    }));
+    const hasPhotoAttachments = messageAttachments.some((item) => String(item.photoAssessmentStatus || "").length > 0);
     if (!retryOfId) setPendingAttachments([]);
-    questionInFlightRef.current = true;
+    questionInFlightRef.current = !skipAiReply;
     inputRef.current?.focus({ preventScroll:true });
     setMessages((current) => retryOfId
       ? current.map((item) => item.id === retryOfId ? { ...item, status:"sending", error:"" } : item)
       // 本地消息 id 与服务端 message_id 用同一个标识：历史轮询回来时是替换
       // 这条乐观消息，而不是再追加一遍。
-      : [...current, {
-          id:messageKey,
-          clientMessageId:messageKey,
-          role:"user",
-          content:question,
-          attachments:attachmentContexts.map((item) => ({
-            upload_id:item.upload_id,
-            file_name:item.file_name,
-            matched_asset:item.matched_asset || null,
-            previewUrl:item.previewUrl || ""
-          })),
-          at:new Date().toISOString(),
-          status:"sending",
-          error:"",
-          optimistic:true
-        }]);
+      : [
+          ...current,
+          {
+            id:messageKey,
+            clientMessageId:messageKey,
+            role:"user",
+            content:question,
+            attachments:messageAttachments,
+            at:new Date().toISOString(),
+            status:skipAiReply ? "confirmed" : "sending",
+            error:"",
+            optimistic:!skipAiReply
+          },
+          ...(hasPhotoAttachments ? [{
+            id:`photo-report-${messageKey}`,
+            parentClientMessageId:messageKey,
+            role:"photo-report",
+            source:"system",
+            content:"",
+            attachments:messageAttachments.map((item) => ({ ...item })),
+            photoAssessmentStatus:"scoring",
+            at:new Date().toISOString()
+          }] : [])
+        ]);
+    // 图片先作为已发送消息出现，再异步生成本地评分，不回写任何评分数据到服务端。
+    void scoreSentPhotoAttachments(messageKey, attachmentContexts);
     if (!retryOfId) setInput("");
     setError("");
+    // 纯图片发送只生成本地照片报告；自评才是下一轮真正的咨询问题。
+    if (skipAiReply) return;
     setIsLoading(true);
     const controller = new AbortController();
     activeRequestRef.current = controller;
@@ -1346,6 +1631,21 @@ export function App() {
     }
   };
 
+  const submitPhotoSelfAssessment = async (question) => {
+    if (isLoading || questionInFlightRef.current) {
+      pendingSelfAssessmentRef.current = question;
+      return;
+    }
+    await sendQuestion({ question });
+  };
+
+  useEffect(() => {
+    if (isLoading || questionInFlightRef.current || !pendingSelfAssessmentRef.current) return;
+    const question = pendingSelfAssessmentRef.current;
+    pendingSelfAssessmentRef.current = "";
+    void sendQuestion({ question });
+  }, [isLoading]);
+
   // 停止等待只结束这一轮回复，不代表撤销已保存的联系方式或已提交的到院登记。
   const stopWaiting = () => {
     stoppedByUserRef.current = true;
@@ -1401,7 +1701,7 @@ export function App() {
         >
           {messages.map((message) => {
             const feedbackKey = message.groupId || message.id;
-            return <ChatMessage key={message.id} message={message} showLeadCapture={message.id === leadPromptMessageId && !leadState.result} leadState={leadState} appointmentState={appointmentState} onLeadSubmit={submitLead} onAppointmentSubmit={submitAppointment} feedback={feedbackByReply[feedbackKey]} onFeedback={(rating) => submitFeedback(message, rating)} onPreview={setKnowledgePreview} onRetry={retryQuestion} />;
+            return <ChatMessage key={message.id} message={message} showLeadCapture={message.id === leadPromptMessageId && !leadState.result} leadState={leadState} appointmentState={appointmentState} onLeadSubmit={submitLead} onAppointmentSubmit={submitAppointment} feedback={feedbackByReply[feedbackKey]} onFeedback={(rating) => submitFeedback(message, rating)} onPreview={setKnowledgePreview} onRetry={retryQuestion} assistantBusy={isLoading} onPhotoSelfAssessmentSubmit={submitPhotoSelfAssessment} />;
           })}
           {leadState.result && <LeadCaptureCard result={leadState.result} status={leadState.status} error="" prompt={{}} onSubmit={submitLead} />}
           {appointmentState.proposal && !appointmentState.intake && <AppointmentActionCard proposal={appointmentState.proposal} profileSignals={appointmentState.profileSignals} leadCaptured={Boolean(leadState.result)} state={appointmentState} onSubmit={submitAppointment} allowSubjectEntry />}
